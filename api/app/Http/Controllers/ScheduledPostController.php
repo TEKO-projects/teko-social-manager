@@ -4,6 +4,8 @@ namespace App\Http\Controllers;
 
 use App\Models\ScheduledPost;
 use App\Services\MetaApiService;
+use App\Services\PostingPlanner;
+use Carbon\CarbonImmutable;
 use Illuminate\Http\Request;
 
 class ScheduledPostController extends Controller
@@ -74,12 +76,87 @@ class ScheduledPostController extends Controller
                 return response()->json(['error' => $error], 422);
             }
             unset($creds['platform']);
-            $scheduledPost->fill($creds + ['status' => 'pending', 'error_message' => null]);
+            $scheduledPost->fill($creds + ['status' => 'pending', 'error_message' => null, 'attempts' => 0, 'retry_at' => null]);
         }
 
         $scheduledPost->save();
 
         return response()->json($scheduledPost);
+    }
+
+    /** Reparte borradores en el calendario: días permitidos × horas (fijas o las mejores de tu audiencia). */
+    public function autoSchedule(Request $request): \Illuminate\Http\JsonResponse
+    {
+        $data = $request->validate([
+            'post_ids'       => 'nullable|array|max:200',
+            'post_ids.*'     => 'integer',
+            'campaign_id'    => 'nullable|integer',
+            'start_date'     => 'nullable|date',
+            'times'          => 'nullable|array|min:1|max:6',
+            'times.*'        => ['string', 'regex:/^([01]\d|2[0-3]):[0-5]\d$/'],
+            'best_times'     => 'boolean',
+            'days_of_week'   => 'nullable|array|min:1',
+            'days_of_week.*' => 'integer|between:0,6',
+            'timezone'       => 'nullable|timezone:all',
+            'dry_run'        => 'boolean',
+        ]);
+        $tz = $data['timezone'] ?? 'America/Santo_Domingo';
+
+        // Por defecto: los borradores con imagen (de la campaña, si se indica), en el orden del feed.
+        $query = ScheduledPost::query();
+        if (!empty($data['post_ids'])) {
+            $posts = $query->whereIn('id', $data['post_ids'])->get()->sortBy(fn ($p) => array_search($p->id, $data['post_ids']))->values();
+            if ($posts->count() !== count(array_unique($data['post_ids']))) {
+                return response()->json(['error' => 'Algún post no existe.'], 422);
+            }
+        } else {
+            $posts = $query->where('status', 'draft')
+                ->when($data['campaign_id'] ?? null, fn ($q, $c) => $q->where('campaign_id', $c))
+                ->orderByRaw('feed_position is null')->orderBy('feed_position')->orderBy('id')->get();
+        }
+
+        $problems = $posts->map(fn ($p) => match (true) {
+            $p->status === 'published' => "El post #{$p->id} ya está publicado.",
+            empty($p->media_urls) && $p->type !== 'text' => "El post #{$p->id} no tiene imagen.",
+            $p->type === 'carousel' && count($p->media_urls ?? []) < 2 => "El carrusel #{$p->id} necesita al menos 2 láminas.",
+            default => null,
+        })->filter()->values();
+        if ($problems->isNotEmpty()) {
+            return response()->json(['error' => $problems->first(), 'problems' => $problems], 422);
+        }
+        if ($posts->isEmpty()) {
+            return response()->json(['plan' => [], 'times' => [], 'note' => 'No hay borradores con imagen para programar.']);
+        }
+
+        $times = $data['times'] ?? ['10:00', '19:00'];
+        $source = 'manual';
+        if (!empty($data['best_times'])) {
+            $ig = auth('sanctum')->user()?->socialCredential('instagram');
+            $best = $ig ? PostingPlanner::bestHours($this->meta->getInstagramOnlineFollowers($ig->meta_user_id, $ig->access_token), $tz) : [];
+            [$times, $source] = $best ? [$best, 'audience'] : [$times, 'default'];
+        }
+
+        $slots = PostingPlanner::slots(
+            $posts->count(),
+            CarbonImmutable::parse($data['start_date'] ?? now($tz)->addDay()->toDateString(), $tz)->startOfDay(),
+            $times,
+            $data['days_of_week'] ?? [0, 1, 2, 3, 4, 5, 6],
+            CarbonImmutable::now($tz)->addMinutes(10),
+        );
+        $plan = $posts->values()->map(fn ($p, $i) => ['id' => $p->id, 'scheduled_at' => $slots[$i]->toIso8601String()]);
+
+        if (empty($data['dry_run'])) {
+            foreach ($posts->values() as $i => $post) {
+                $creds = ['platform' => $post->platform];
+                if ($error = $this->attachCredentials($request, $creds)) {
+                    return response()->json(['error' => $error], 422);
+                }
+                unset($creds['platform']);
+                $post->fill($creds + ['scheduled_at' => $slots[$i], 'status' => 'pending', 'error_message' => null, 'attempts' => 0, 'retry_at' => null])->save();
+            }
+        }
+
+        return response()->json(['plan' => $plan, 'times' => $times, 'times_source' => $source, 'dry_run' => !empty($data['dry_run'])]);
     }
 
     public function reorder(Request $request): \Illuminate\Http\JsonResponse
@@ -183,7 +260,7 @@ class ScheduledPostController extends Controller
         }
     }
 
-    public function publishNow(ScheduledPost $post): void
+    public function publishNow(ScheduledPost $post, bool $retry = false): void
     {
         $igToken  = $post->ig_token;
         $igUserId = $post->ig_user_id;
@@ -228,9 +305,21 @@ class ScheduledPostController extends Controller
                 throw new \RuntimeException('No se encontraron plataformas válidas para publicar.');
             }
 
-            $post->update(['status' => 'published', 'error_message' => null]);
+            $post->update(['status' => 'published', 'error_message' => null, 'retry_at' => null]);
         } catch (\Throwable $e) {
-            $post->update(['status' => 'failed', 'error_message' => $e->getMessage()]);
+            // En el publicador automático, un fallo temporal se reintenta con espera creciente antes de darlo por fallido.
+            $attempts = (int) $post->attempts; // null en un modelo recién creado que aún no se ha releído
+            if ($retry && $attempts < PostingPlanner::MAX_RETRIES && PostingPlanner::isTransient($e->getMessage())) {
+                $post->update([
+                    'status' => 'pending',
+                    'error_message' => null,
+                    'attempts' => $attempts + 1,
+                    'retry_at' => now()->addMinutes(PostingPlanner::BACKOFF_MINUTES[$attempts]),
+                ]);
+                throw $e;
+            }
+            $prefix = $attempts > 0 ? 'Falló tras ' . ($attempts + 1) . ' intentos: ' : '';
+            $post->update(['status' => 'failed', 'error_message' => $prefix . $e->getMessage(), 'retry_at' => null]);
             throw $e;
         }
     }

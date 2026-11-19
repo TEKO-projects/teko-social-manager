@@ -28,6 +28,7 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import ImageUpload from "@/components/ImageUpload";
 import FolderImport from "@/components/FolderImport";
+import AutoScheduleDialog from "@/components/AutoScheduleDialog";
 import { useToast } from "@/components/Toaster";
 import { useConfirm } from "@/components/ConfirmDialog";
 import PostPreview from "@/components/PostPreview";
@@ -468,6 +469,7 @@ function FeedPlanner() {
               Nueva campaña
             </Button>
             <FolderImport campaignId={campaignFilter} onImported={load} />
+            <AutoScheduleDialog posts={planned} campaign={activeCampaign} igConnected={!!status?.instagram.connected} onDone={load} />
             <Button onClick={createDraft} className="h-10 rounded-full px-4">
               <Plus className="size-4" />
               Nuevo borrador

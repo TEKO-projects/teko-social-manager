@@ -104,6 +104,7 @@ Route::prefix('facebook')->middleware('social:facebook')->group(function () {
 Route::middleware('auth:sanctum')->group(function () {
     Route::get('/scheduled-posts', [ScheduledPostController::class, 'index']);
     Route::post('/scheduled-posts', [ScheduledPostController::class, 'store']);
+    Route::post('/scheduled-posts/auto-schedule', [ScheduledPostController::class, 'autoSchedule']);
     Route::post('/scheduled-posts/reorder', [ScheduledPostController::class, 'reorder']);
     Route::post('/scheduled-posts/{scheduledPost}/duplicate', [ScheduledPostController::class, 'duplicate']);
     Route::patch('/scheduled-posts/{scheduledPost}', [ScheduledPostController::class, 'update']);

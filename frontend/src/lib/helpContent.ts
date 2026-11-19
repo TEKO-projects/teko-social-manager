@@ -128,6 +128,22 @@ export const guides: Guide[] = [
     ],
   },
   {
+    id: "autoprogramar",
+    title: "Programar automáticamente y mejores horas",
+    summary: "Reparte todos tus borradores en el calendario con un clic.",
+    steps: [
+      { text: "En «Feed y campañas» elige una campaña (o «Todo el feed») y pulsa «Programar automáticamente»." },
+      { text: "Elige el día de inicio, los días de la semana y las horas. Si tienes Instagram conectado, marca «Usar las mejores horas de mi audiencia»." },
+      { text: "Pulsa «Ver plan» para revisar qué post sale cada día y a qué hora. Nada se guarda todavía." },
+      { text: "Si te gusta, pulsa «Programar». Los borradores pasan a programados en el orden del feed." },
+    ],
+    tips: [
+      "Los borradores sin imagen, o carruseles con menos de 2 láminas, se dejan fuera para que no fallen.",
+      "Si una publicación falla por un problema temporal de Instagram, el sistema la reintenta solo a los 5, 15 y 45 minutos. Solo te avisa si sigue fallando.",
+      "La campana te avisa si un post programado no se podrá publicar, si una campaña empieza sin posts programados o si termina con borradores pendientes.",
+    ],
+  },
+  {
     id: "calendario",
     title: "Ver y organizar el calendario",
     summary: "Consulta qué se publica cada día.",

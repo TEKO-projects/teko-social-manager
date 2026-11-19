@@ -73,6 +73,8 @@ export type ScheduledPost = {
   campaign_id: number | null;
   feed_position: number | null;
   error_message: string | null;
+  attempts?: number;
+  retry_at?: string | null;
   meta_post_id: string | null;
   ig_user_id: string | null;
   fb_page_id: string | null;

@@ -13,8 +13,10 @@ class PublishScheduledPosts extends Command
 
     public function handle(ScheduledPostController $controller): void
     {
+        // Vencidos: a su hora, o a la hora de su reintento si falló antes por un error temporal.
         $due = ScheduledPost::where('status', 'pending')
-            ->where('scheduled_at', '<=', now())
+            ->where(fn ($q) => $q->where(fn ($q) => $q->whereNull('retry_at')->where('scheduled_at', '<=', now()))
+                ->orWhere('retry_at', '<=', now()))
             ->get();
 
         if ($due->isEmpty()) {
@@ -38,7 +40,7 @@ class PublishScheduledPosts extends Command
             $post->update(['error_message' => null]);
 
             try {
-                $controller->publishNow($post);
+                $controller->publishNow($post, retry: true);
                 $this->info("Published post #{$post->id}");
             } catch (\Throwable $e) {
                 $this->error("Failed post #{$post->id}: {$e->getMessage()}");

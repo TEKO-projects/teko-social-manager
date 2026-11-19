@@ -2,11 +2,11 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { AlertCircle, Bell, CalendarClock, CheckCircle2, Link2 } from "lucide-react";
+import { AlertCircle, AlertTriangle, Bell, CalendarClock, CheckCircle2, Link2, RefreshCw } from "lucide-react";
 import { api } from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
-import type { ScheduledPost } from "@/lib/types";
+import type { Campaign, ScheduledPost } from "@/lib/types";
 
 type Notice = { id: string; icon: typeof Bell; color: string; title: string; text: string; at: number; href: string };
 
@@ -34,19 +34,39 @@ function inFuture(ms: number, now: number) {
   return m < 60 ? `en ${Math.max(m, 1)} min` : `en ${Math.round(m / 60)} h`;
 }
 
+/** Lo que hará fallar la publicación si nadie lo corrige antes. */
+function publishProblem(p: ScheduledPost): string | null {
+  const n = p.media_urls?.length ?? 0;
+  if (p.type !== "text" && n === 0) return "No tiene imagen ni video.";
+  if (p.type === "carousel" && n < 2) return "Un carrusel necesita al menos 2 láminas.";
+  if (p.type === "carousel" && n > 10) return "Un carrusel admite máximo 10 láminas.";
+  if ((p.caption?.length ?? 0) > 2200) return "El texto supera los 2.200 caracteres.";
+  if ((p.caption?.match(/#[\p{L}\d_]+/gu)?.length ?? 0) > 30) return "Tiene más de 30 hashtags.";
+  return null;
+}
+
+/** Días naturales hasta una fecha YYYY-MM-DD (0 = hoy). */
+const daysUntil = (date: string, now: number) => {
+  const today = new Date(now);
+  today.setHours(0, 0, 0, 0);
+  return Math.round((new Date(`${date.slice(0, 10)}T00:00:00`).getTime() - today.getTime()) / DAY);
+};
+
 const snippet = (p: ScheduledPost) => p.caption?.trim().slice(0, 60) || "Post sin texto";
 
 /** Avisos calculados con los datos del sistema: fallos, próximas publicaciones, publicaciones recientes y conexión. */
 export default function NotificationBell() {
   const { status } = useAuth();
   const [posts, setPosts] = useState<ScheduledPost[]>([]);
+  const [campaigns, setCampaigns] = useState<Campaign[]>([]);
   const [seen, setSeen] = useState<string[]>(() => (typeof window === "undefined" ? [] : readSeen()));
   const [now, setNow] = useState(0); // se fija al refrescar: así el render no depende del reloj
 
   const refresh = useCallback(() => {
-    api<ScheduledPost[]>("/scheduled-posts")
-      .then((p) => {
+    Promise.all([api<ScheduledPost[]>("/scheduled-posts"), api<Campaign[]>("/campaigns").catch(() => [] as Campaign[])])
+      .then(([p, c]) => {
         setPosts(p);
+        setCampaigns(c);
         setNow(Date.now());
       })
       .catch(() => {});
@@ -68,7 +88,12 @@ export default function NotificationBell() {
     for (const p of posts) {
       const updated = new Date(p.updated_at).getTime();
       const when = p.scheduled_at ? new Date(p.scheduled_at).getTime() : 0;
-      if (p.status === "failed") {
+      const problem = p.status === "pending" && when - now < DAY ? publishProblem(p) : null;
+      if (problem) {
+        out.push({ id: `blocked-${p.id}-${p.updated_at}`, icon: AlertTriangle, color: "#f0716a", title: "Este post no se podrá publicar", text: problem, at: when, href: `/feed?post=${p.id}` });
+      } else if (p.status === "pending" && (p.attempts ?? 0) > 0) {
+        out.push({ id: `retry-${p.id}-${p.attempts}`, icon: RefreshCw, color: "#e5c26b", title: `Reintentando publicar (intento ${(p.attempts ?? 0) + 1} de 4)`, text: "Instagram falló por un error temporal. Lo vuelvo a intentar solo.", at: updated, href: `/feed?post=${p.id}` });
+      } else if (p.status === "failed") {
         out.push({ id: `failed-${p.id}-${p.updated_at}`, icon: AlertCircle, color: "#f0716a", title: "No se pudo publicar", text: p.error_message || snippet(p), at: updated, href: `/feed?post=${p.id}` });
       } else if (p.status === "pending" && when > now && when - now < DAY) {
         out.push({ id: `soon-${p.id}-${p.scheduled_at}`, icon: CalendarClock, color: "#d9a47a", title: `Se publica ${inFuture(when, now)}`, text: snippet(p), at: now, href: `/feed?post=${p.id}` });
@@ -76,8 +101,22 @@ export default function NotificationBell() {
         out.push({ id: `done-${p.id}`, icon: CheckCircle2, color: "#6fcf97", title: "Publicado", text: snippet(p), at: updated, href: "/posts" });
       }
     }
+
+    // Campañas que empiezan o terminan pronto sin estar listas.
+    for (const c of campaigns) {
+      const inC = posts.filter((p) => p.campaign_id === c.id);
+      const startsIn = c.starts_on ? daysUntil(c.starts_on, now) : null;
+      const endsIn = c.ends_on ? daysUntil(c.ends_on, now) : null;
+      if (startsIn !== null && startsIn >= 0 && startsIn <= 3 && !inC.some((p) => p.status === "pending" || p.status === "published")) {
+        out.push({ id: `camp-start-${c.id}-${c.starts_on}`, icon: CalendarClock, color: "#d9a47a", title: `«${c.name}» ${startsIn === 0 ? "empieza hoy" : `empieza en ${startsIn} día(s)`}`, text: "Aún no tiene posts programados.", at: now, href: `/feed?campaign=${c.id}` });
+      }
+      const drafts = inC.filter((p) => p.status === "draft").length;
+      if (endsIn !== null && endsIn >= 0 && endsIn <= 3 && drafts > 0) {
+        out.push({ id: `camp-end-${c.id}-${c.ends_on}-${drafts}`, icon: AlertTriangle, color: "#e5c26b", title: `«${c.name}» ${endsIn === 0 ? "termina hoy" : `termina en ${endsIn} día(s)`}`, text: `Quedan ${drafts} borrador(es) sin programar.`, at: now, href: `/feed?campaign=${c.id}` });
+      }
+    }
     return out.sort((a, b) => b.at - a.at).slice(0, 15);
-  }, [posts, status, now]);
+  }, [posts, campaigns, status, now]);
 
   const unread = notices.filter((n) => !seen.includes(n.id)).length;
 

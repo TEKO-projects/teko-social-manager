@@ -2,7 +2,6 @@
 
 namespace App\Http\Controllers;
 
-use Carbon\CarbonImmutable;
 use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Http\Response;
@@ -123,8 +122,10 @@ class McpController extends Controller
             ], ['id']),
             $tool('schedule_post', 'Programa un borrador para una fecha y hora (ISO 8601).', ['id' => $id, 'scheduled_at' => ['type' => 'string']], ['id', 'scheduled_at']),
             $tool('unschedule_post', 'Devuelve un post programado a borrador (no se publicará).', ['id' => $id], ['id']),
-            $tool('auto_schedule', 'Automatización: reparte borradores en el calendario. Asigna fechas desde start_date, N posts por día a las horas indicadas, saltando las horas pasadas.', [
-                'post_ids' => ['type' => 'array', 'items' => ['type' => 'integer'], 'description' => 'En el orden de publicación. Si se omite: todos los borradores con imagen, en el orden del feed'],
+            $tool('auto_schedule', 'Automatización: reparte borradores en el calendario desde start_date, a las horas indicadas o a las mejores horas de tu audiencia (best_times). Sin post_ids toma los borradores con imagen (de campaign_id si se indica) en el orden del feed. Usa dry_run para ver el plan antes.', [
+                'post_ids' => ['type' => 'array', 'items' => ['type' => 'integer'], 'description' => 'En el orden de publicación'],
+                'campaign_id' => ['type' => 'integer', 'description' => 'Solo los borradores de esta campaña'],
+                'best_times' => ['type' => 'boolean', 'description' => 'Usar las horas con más seguidores en línea (si no hay datos, usa times)'],
                 'start_date' => ['type' => 'string', 'description' => 'YYYY-MM-DD; por defecto mañana'],
                 'times' => ['type' => 'array', 'items' => ['type' => 'string'], 'description' => 'Horas HH:MM; por defecto ["10:00","19:00"]'],
                 'days_of_week' => ['type' => 'array', 'items' => ['type' => 'integer', 'minimum' => 0, 'maximum' => 6], 'description' => '0=domingo…6=sábado; por defecto todos'],
@@ -189,7 +190,7 @@ class McpController extends Controller
                 'update_post' => $this->api($request, 'PATCH', '/scheduled-posts/' . (int) $a['id'], $this->only($a, ['caption', 'media_urls', 'type', 'campaign_id', 'scheduled_at'])),
                 'schedule_post' => $this->api($request, 'PATCH', '/scheduled-posts/' . (int) $a['id'], ['scheduled_at' => $a['scheduled_at'], 'status' => 'pending']),
                 'unschedule_post' => $this->api($request, 'PATCH', '/scheduled-posts/' . (int) $a['id'], ['status' => 'draft']),
-                'auto_schedule' => $this->autoSchedule($request, $a),
+                'auto_schedule' => $this->api($request, 'POST', '/scheduled-posts/auto-schedule', $this->only($a, ['post_ids', 'campaign_id', 'start_date', 'times', 'best_times', 'days_of_week', 'timezone', 'dry_run'])),
                 'duplicate_post' => $this->api($request, 'POST', '/scheduled-posts/' . (int) $a['id'] . '/duplicate'),
                 'publish_post_now' => $this->api($request, 'POST', '/scheduled-posts/' . (int) $a['id'] . '/publish'),
                 'delete_post' => $this->api($request, 'DELETE', '/scheduled-posts/' . (int) $a['id']),
@@ -258,89 +259,6 @@ class McpController extends Controller
             ->take(min(100, max(1, (int) ($a['limit'] ?? 30))))
             ->map(fn ($p) => $this->slim($p) + ['media_urls' => $p['media_urls'] ?? []])
             ->values()->all();
-    }
-
-    private function autoSchedule(Request $request, array $a): array
-    {
-        $tz = $a['timezone'] ?? 'America/Santo_Domingo';
-        if (!in_array($tz, timezone_identifiers_list(), true)) {
-            throw new McpToolError("Zona horaria no válida: {$tz}");
-        }
-
-        $times = $a['times'] ?? ['10:00', '19:00'];
-        foreach ($times as $t) {
-            if (!preg_match('/^([01]\d|2[0-3]):[0-5]\d$/', $t)) {
-                throw new McpToolError("Hora no válida: {$t} (usa HH:MM)");
-            }
-        }
-        sort($times);
-        $days = $a['days_of_week'] ?? [0, 1, 2, 3, 4, 5, 6];
-        if (!$days) {
-            throw new McpToolError('days_of_week no puede estar vacío.');
-        }
-
-        $all = collect($this->api($request, 'GET', '/scheduled-posts'))->keyBy('id');
-        $ids = isset($a['post_ids'])
-            ? array_map('intval', $a['post_ids'])
-            : $all->where('status', 'draft')->filter(fn ($p) => !empty($p['media_urls']))->sortBy('feed_position')->keys()->all();
-
-        foreach ($ids as $id) {
-            $p = $all->get($id);
-            if (!$p || $p['status'] === 'published') {
-                throw new McpToolError("El post {$id} no existe o ya está publicado.");
-            }
-            if (empty($p['media_urls']) && $p['type'] !== 'text') {
-                throw new McpToolError("El post {$id} no tiene imagen; añádela antes de programarlo.");
-            }
-        }
-        if (!$ids) {
-            return ['scheduled' => [], 'note' => 'No hay borradores con imagen para programar.'];
-        }
-
-        $slots = self::slots(
-            count($ids),
-            CarbonImmutable::parse($a['start_date'] ?? now($tz)->addDay()->toDateString(), $tz)->startOfDay(),
-            $times,
-            $days,
-            CarbonImmutable::now($tz)->addMinutes(10),
-        );
-
-        $plan = array_map(fn ($id, $when) => ['id' => $id, 'scheduled_at' => $when->toIso8601String()], $ids, $slots);
-        if (!empty($a['dry_run'])) {
-            return ['dry_run' => true, 'plan' => $plan];
-        }
-
-        $done = [];
-        foreach ($plan as $step) {
-            try {
-                $this->api($request, 'PATCH', "/scheduled-posts/{$step['id']}", ['scheduled_at' => $step['scheduled_at'], 'status' => 'pending']);
-                $done[] = $step;
-            } catch (McpToolError $e) {
-                return ['scheduled' => $done, 'stopped_at' => $step['id'], 'error' => $e->getMessage()];
-            }
-        }
-
-        return ['scheduled' => $done];
-    }
-
-    /** Siguientes $n huecos de publicación: días permitidos × horas, sin pasar por fechas anteriores a $notBefore. */
-    public static function slots(int $n, CarbonImmutable $start, array $times, array $days, CarbonImmutable $notBefore): array
-    {
-        $out = [];
-        for ($day = $start; count($out) < $n && $day->diffInDays($start, true) <= 366 * 2; $day = $day->addDay()) {
-            if (!in_array($day->dayOfWeek, $days, true)) {
-                continue;
-            }
-            foreach ($times as $t) {
-                [$h, $m] = array_map('intval', explode(':', $t));
-                $slot = $day->setTime($h, $m);
-                if ($slot->greaterThanOrEqualTo($notBefore) && count($out) < $n) {
-                    $out[] = $slot;
-                }
-            }
-        }
-
-        return $out;
     }
 
     // ── Utilidades ─────────────────────────────────────────────────────────
