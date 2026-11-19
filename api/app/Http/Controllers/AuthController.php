@@ -132,7 +132,7 @@ class AuthController extends Controller
 
             // ── Issue Sanctum token ──────────────────────────────────────────
             // Revoke old tokens to keep sessions clean
-            $user->tokens()->delete();
+            $user->tokens()->where('name', 'not like', 'mcp:%')->delete(); // los tokens MCP sobreviven a reconectar Meta
             $appToken = $user->createToken('teko-social')->plainTextToken;
 
             $params = http_build_query([

@@ -5,6 +5,7 @@ use App\Http\Controllers\FacebookController;
 use App\Http\Controllers\InstagramController;
 use App\Http\Controllers\MessagesController;
 use App\Http\Controllers\ScheduledPostController;
+use App\Http\Controllers\McpController;
 use App\Http\Controllers\PasskeyController;
 use App\Http\Controllers\StorageController;
 use App\Http\Controllers\SystemAuthController;
@@ -19,68 +20,8 @@ Route::get('/auth/me', [AuthController::class, 'me']);
 Route::post('/auth/logout', [AuthController::class, 'logout']);
 Route::post('/auth/disconnect', [AuthController::class, 'disconnectSocial']);
 
-// Diagnostic endpoint (temporary)
-Route::get('/debug/db', function () {
-    try {
-        $dbPath = config('database.connections.sqlite.database');
-        $envDb = env('DB_DATABASE', 'NOT SET');
-        $getenv = getenv('DB_DATABASE') ?: 'NOT SET';
-        $fileExists = file_exists($dbPath);
-        $fileSize = $fileExists ? filesize($dbPath) : 0;
-        $writable = $fileExists ? is_writable($dbPath) : false;
-
-        $tables = [];
-        try {
-            $tables = \Illuminate\Support\Facades\Schema::getTableListing();
-        } catch (\Throwable $e) {
-            $tables = ['error' => $e->getMessage()];
-        }
-
-        return response()->json([
-            'config_db_path' => $dbPath,
-            'env_DB_DATABASE' => $envDb,
-            'getenv_DB_DATABASE' => $getenv,
-            'database_path_helper' => database_path('database.sqlite'),
-            'file_exists' => $fileExists,
-            'file_size' => $fileSize,
-            'writable' => $writable,
-            'tables' => $tables,
-            'cached_config_exists' => file_exists(base_path('bootstrap/cache/config.php')),
-        ]);
-    } catch (\Throwable $e) {
-        return response()->json([
-            'error' => $e->getMessage(),
-        ], 500);
-    }
-});
-
-Route::post('/debug/migrate', function () {
-    try {
-        \Illuminate\Support\Facades\Artisan::call('migrate:fresh', ['--force' => true]);
-        $output = \Illuminate\Support\Facades\Artisan::output();
-        $tables = \Illuminate\Support\Facades\Schema::getTableListing();
-        return response()->json(['output' => $output, 'tables' => $tables]);
-    } catch (\Throwable $e) {
-        return response()->json(['error' => $e->getMessage(), 'trace' => $e->getTraceAsString()], 500);
-    }
-});
-
 // System auth (email/password)
 Route::post('/auth/system/register', [SystemAuthController::class, 'register']);
-Route::post('/debug/register', function (\Illuminate\Http\Request $request) {
-    try {
-        $validated = $request->validate([
-            'name' => ['required', 'string', 'max:120'],
-            'email' => ['required', 'email', 'max:180', 'unique:users,email'],
-            'password' => ['required', 'string', 'min:8'],
-        ]);
-        $user = \App\Models\User::create($validated);
-        $token = $user->createToken('teko-frontend')->plainTextToken;
-        return response()->json(['ok' => true, 'user_id' => $user->id, 'token' => substr($token, 0, 10) . '...']);
-    } catch (\Throwable $e) {
-        return response()->json(['error' => $e->getMessage(), 'file' => $e->getFile(), 'line' => $e->getLine()], 500);
-    }
-});
 Route::post('/auth/system/login', [SystemAuthController::class, 'login']);
 Route::post('/auth/passkey/login-options', [PasskeyController::class, 'loginOptions'])->middleware('throttle:20,1');
 Route::post('/auth/passkey/login', [PasskeyController::class, 'loginVerify'])->middleware('throttle:10,1');
@@ -97,6 +38,9 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::patch('/auth/system/email', [SystemAuthController::class, 'updateEmail']);
     Route::patch('/auth/system/password', [SystemAuthController::class, 'updatePassword']);
 
+    Route::get('/mcp/tokens', [McpController::class, 'tokens']);
+    Route::post('/mcp/tokens', [McpController::class, 'createToken']);
+    Route::delete('/mcp/tokens/{id}', [McpController::class, 'revokeToken']);
     Route::get('/storage/usage', [StorageController::class, 'usage']);
     Route::get('/workspace/dashboard', [WorkspaceController::class, 'dashboard']);
     Route::get('/workspace/planner/meta', [WorkspaceController::class, 'plannerMeta']);
@@ -113,7 +57,7 @@ Route::middleware('auth:sanctum')->group(function () {
 });
 
 // File upload & serve
-Route::post('/upload', [UploadController::class, 'upload']);
+Route::post('/upload', [UploadController::class, 'upload'])->middleware('auth:sanctum');
 Route::get('/uploads/{filename}', [UploadController::class, 'serve'])->where('filename', '[a-zA-Z0-9\-\.]+');
 
 // Instagram
@@ -156,17 +100,24 @@ Route::prefix('facebook')->middleware('social:facebook')->group(function () {
     Route::patch('/posts/{postId}', [FacebookController::class, 'updatePost']);
 });
 
-// Scheduled posts
-Route::get('/scheduled-posts', [ScheduledPostController::class, 'index']);
-Route::post('/scheduled-posts', [ScheduledPostController::class, 'store']);
-Route::post('/scheduled-posts/reorder', [ScheduledPostController::class, 'reorder']);
-Route::post('/scheduled-posts/{scheduledPost}/duplicate', [ScheduledPostController::class, 'duplicate']);
-Route::patch('/scheduled-posts/{scheduledPost}', [ScheduledPostController::class, 'update']);
-Route::delete('/scheduled-posts/{scheduledPost}', [ScheduledPostController::class, 'destroy']);
-Route::post('/scheduled-posts/{scheduledPost}/publish', [ScheduledPostController::class, 'publish']);
+// Scheduled posts y campañas (requieren sesión)
+Route::middleware('auth:sanctum')->group(function () {
+    Route::get('/scheduled-posts', [ScheduledPostController::class, 'index']);
+    Route::post('/scheduled-posts', [ScheduledPostController::class, 'store']);
+    Route::post('/scheduled-posts/reorder', [ScheduledPostController::class, 'reorder']);
+    Route::post('/scheduled-posts/{scheduledPost}/duplicate', [ScheduledPostController::class, 'duplicate']);
+    Route::patch('/scheduled-posts/{scheduledPost}', [ScheduledPostController::class, 'update']);
+    Route::delete('/scheduled-posts/{scheduledPost}', [ScheduledPostController::class, 'destroy']);
+    Route::post('/scheduled-posts/{scheduledPost}/publish', [ScheduledPostController::class, 'publish']);
 
-// Campañas (agrupan posts del planificador de feed)
-Route::get('/campaigns', [CampaignController::class, 'index']);
-Route::post('/campaigns', [CampaignController::class, 'store']);
-Route::patch('/campaigns/{campaign}', [CampaignController::class, 'update']);
-Route::delete('/campaigns/{campaign}', [CampaignController::class, 'destroy']);
+    // Campañas (agrupan posts del planificador de feed)
+    Route::get('/campaigns', [CampaignController::class, 'index']);
+    Route::post('/campaigns', [CampaignController::class, 'store']);
+    Route::patch('/campaigns/{campaign}', [CampaignController::class, 'update']);
+    Route::delete('/campaigns/{campaign}', [CampaignController::class, 'destroy']);
+});
+
+
+// Servidor MCP (Model Context Protocol): Claude u otra IA gestiona el sistema con un token personal.
+Route::post('/mcp', [McpController::class, 'handle'])->middleware(['auth:sanctum', 'throttle:120,1']);
+Route::get('/mcp', fn () => response()->json(['error' => 'Usa POST (MCP Streamable HTTP).'], 405));

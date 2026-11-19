@@ -35,6 +35,23 @@ export const guides: Guide[] = [
     ],
   },
   {
+    id: "ia-mcp",
+    title: "Controlar el sistema con IA (Claude, MCP)",
+    summary: "Conecta Claude u otra IA para planificar, programar y responder con lenguaje natural.",
+    steps: [
+      { text: "Entra en Configuración y busca la tarjeta «Conectar con IA (MCP)»." },
+      { text: "Escribe un nombre para la conexión (por ejemplo «Claude de mi Mac») y pulsa «Conectar una IA»." },
+      { text: "Elige tu herramienta (Claude Code, Claude Desktop o Cursor) y copia la configuración que aparece. El token solo se muestra una vez." },
+      { text: "Pega la configuración en tu IA y reiníciala. Ya puedes pedirle cosas como «programa los borradores de la campaña Black Friday de lunes a viernes a las 7 pm» o «¿qué mensajes tengo sin responder?»." },
+      { text: "Para quitar el acceso, pulsa la papelera junto a la conexión. La IA deja de entrar al instante." },
+    ],
+    tips: [
+      "El token da acceso a tu cuenta: no lo compartas ni lo subas a un repositorio.",
+      "La IA pide tu confirmación antes de publicar o borrar.",
+      "Claude en la web (claude.ai) todavía no es compatible; usa Claude Code o Claude Desktop.",
+    ],
+  },
+  {
     id: "conectar",
     title: "Conectar Instagram y Facebook",
     summary: "Enlaza tus redes para publicar, ver mensajes y estadísticas.",
