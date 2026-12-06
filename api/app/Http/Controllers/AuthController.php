@@ -242,7 +242,7 @@ class AuthController extends Controller
         if ($platform) {
             $user->socialCredentials()->where('platform', $platform)->delete();
         } else {
-            $user->socialCredentials()->delete();
+            $user->socialCredentials()->whereIn('platform', ['instagram', 'facebook'])->delete(); // WhatsApp se gestiona aparte
             $user->update(['meta_id' => null]);
         }
 

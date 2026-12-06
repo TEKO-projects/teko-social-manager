@@ -10,6 +10,7 @@ use App\Http\Controllers\PasskeyController;
 use App\Http\Controllers\StorageController;
 use App\Http\Controllers\SystemAuthController;
 use App\Http\Controllers\UploadController;
+use App\Http\Controllers\WhatsappController;
 use App\Http\Controllers\WorkspaceController;
 use App\Http\Controllers\CampaignController;
 use Illuminate\Support\Facades\Route;
@@ -38,6 +39,14 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::patch('/auth/system/email', [SystemAuthController::class, 'updateEmail']);
     Route::patch('/auth/system/password', [SystemAuthController::class, 'updatePassword']);
 
+    Route::get('/whatsapp/bot', [WhatsappController::class, 'show']);
+    Route::put('/whatsapp/connection', [WhatsappController::class, 'connect']);
+    Route::delete('/whatsapp/connection', [WhatsappController::class, 'disconnect']);
+    Route::put('/whatsapp/bot', [WhatsappController::class, 'updateBot']);
+    Route::post('/whatsapp/bot/simulate', [WhatsappController::class, 'simulate']);
+    Route::post('/whatsapp/rules', [WhatsappController::class, 'storeRule']);
+    Route::patch('/whatsapp/rules/{rule}', [WhatsappController::class, 'updateRule']);
+    Route::delete('/whatsapp/rules/{rule}', [WhatsappController::class, 'destroyRule']);
     Route::get('/mcp/tokens', [McpController::class, 'tokens']);
     Route::post('/mcp/tokens', [McpController::class, 'createToken']);
     Route::delete('/mcp/tokens/{id}', [McpController::class, 'revokeToken']);
@@ -122,3 +131,7 @@ Route::middleware('auth:sanctum')->group(function () {
 // Servidor MCP (Model Context Protocol): Claude u otra IA gestiona el sistema con un token personal.
 Route::post('/mcp', [McpController::class, 'handle'])->middleware(['auth:sanctum', 'throttle:120,1']);
 Route::get('/mcp', fn () => response()->json(['error' => 'Usa POST (MCP Streamable HTTP).'], 405));
+
+// Webhook de WhatsApp (público; el POST se valida con la firma de Meta).
+Route::get('/whatsapp/webhook', [WhatsappController::class, 'verify']);
+Route::post('/whatsapp/webhook', [WhatsappController::class, 'receive'])->middleware('throttle:600,1');

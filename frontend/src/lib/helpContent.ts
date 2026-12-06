@@ -182,6 +182,24 @@ export const guides: Guide[] = [
     ],
   },
   {
+    id: "whatsapp-bot",
+    title: "Bot de WhatsApp: respuestas automáticas",
+    summary: "Conecta tu número y deja que un bot responda, muestre un menú y te pase los chats que necesitan una persona.",
+    steps: [
+      { text: "En Meta (Business Settings → Usuarios del sistema) crea un usuario, asígnale tu app y tu cuenta de WhatsApp y genera un token con los permisos whatsapp_business_messaging y whatsapp_business_management." },
+      { text: "Entra en «Bot de WhatsApp», pega el ID del número, el ID de la cuenta (WABA) y el token, y pulsa «Conectar WhatsApp». El sistema lo valida con Meta." },
+      { text: "Copia la URL y el token de verificación del webhook y pégalos en tu app de Meta → WhatsApp → Configuración. Suscríbete al campo «messages»." },
+      { text: "Crea tus respuestas automáticas (por ejemplo «Precios», «Horario», «Ubicación»), con sus palabras clave y, si quieres, botones de seguimiento." },
+      { text: "Ajusta la bienvenida, el texto cuando no entiende, tu horario y el mensaje para pasar con una persona. Pruébalo en «Probar el bot» y actívalo." },
+    ],
+    tips: [
+      "Las reglas aparecen como menú: con 1-3 son botones y con 4-10, una lista desplegable.",
+      "Si el cliente escribe «asesor» (o las palabras que elijas), el bot le avisa y se calla durante la pausa para que respondas tú desde WhatsApp.",
+      "WhatsApp solo deja responder libremente durante 24 h desde el último mensaje del cliente; el bot siempre responde dentro de ese plazo.",
+      "Las conversaciones no se guardan en el sistema: siguen en tu WhatsApp.",
+    ],
+  },
+  {
     id: "comentarios",
     title: "Moderar comentarios",
     summary: "Responde, oculta o elimina comentarios de tus publicaciones.",

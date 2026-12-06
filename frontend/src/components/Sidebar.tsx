@@ -11,6 +11,7 @@ import {
   MessageSquare,
   BarChart3,
   Sparkles,
+  MessageCircle,
   FileText,
   Settings,
   Grid3x3,
@@ -40,6 +41,7 @@ export const navGroups = [
       { href: "/inbox", label: "Inbox", icon: Inbox },
       { href: "/comments", label: "Comentarios", icon: MessageSquare },
       { href: "/automations", label: "Automatizaciones", icon: Sparkles },
+      { href: "/whatsapp", label: "Bot de WhatsApp", icon: MessageCircle },
     ],
   },
   {
