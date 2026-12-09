@@ -1,11 +1,12 @@
 "use client";
 
-import { FormEvent, useEffect, useRef, useState } from "react";
-import { Bot, Check, Copy, MessageCircle, Plus, RotateCcw, Send, Trash2 } from "lucide-react";
+import { FormEvent, useCallback, useEffect, useRef, useState } from "react";
+import { Bot, Check, Copy, FileText, MessageCircle, Plus, RotateCcw, Send, Trash2 } from "lucide-react";
 import { api } from "@/lib/api";
 import { useToast } from "@/components/Toaster";
 import { useConfirm } from "@/components/ConfirmDialog";
 import Card from "@/components/Card";
+import ImageUpload from "@/components/ImageUpload";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -21,24 +22,41 @@ type BotConfig = Texts & {
   handoff_minutes: number;
   defaults: Texts & { handoff_keywords: string[] };
 };
-type Rule = { id: number; name: string; enabled: boolean; keywords: string[] | null; reply_text: string; buttons: string[] | null };
+type Rule = { id: number; name: string; enabled: boolean; keywords: string[] | null; reply_text: string; buttons: string[] | null; media_url: string | null };
+type Template = { key: string; label: string; rules: string[] };
 type Data = {
   connection: { connected: boolean; phone?: string; name?: string; phone_number_id?: string; waba_id?: string };
   webhook: { url: string; verify_token: string };
   bot: BotConfig;
   rules: Rule[];
+  templates: Template[];
+  usage: { month_sent: number; free_limit: number };
 };
+type Media = { link: string; caption?: string; filename?: string };
 type Reply =
   | { type: "text"; text: { body: string } }
+  | { type: "image"; image: Media }
+  | { type: "document"; document: Media }
   | {
       type: "interactive";
       interactive: {
         type: "button" | "list";
+        header?: { type: "image" | "document"; image?: Media; document?: Media };
         body: { text: string };
         action: { buttons?: { reply: { id: string; title: string } }[]; sections?: { rows: { id: string; title: string }[] }[] };
       };
     };
 type ChatLine = { from: "user" | "bot"; reply?: Reply; text?: string };
+type Contact = {
+  id: number;
+  name: string | null;
+  phone: string | null;
+  last_inbound_at: string | null;
+  paused: boolean;
+  handoff_at: string | null;
+  last_message?: { author: string; body: string; created_at: string } | null;
+};
+type Msg = { id: number; author: "customer" | "bot" | "human"; body: string; created_at: string };
 
 const DAYS = ["Domingo", "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado"];
 const list = (s: string) => s.split(",").map((x) => x.trim()).filter(Boolean);
@@ -67,8 +85,9 @@ export default function WhatsappBotPage() {
       <h1 className="sr-only">Bot de WhatsApp</h1>
       <div className="min-w-0 space-y-6">
         <ConnectionCard data={data} onChange={setData} onDisconnect={load} />
+        {data.connection.connected && <ConversationsCard />}
         <BotCard bot={data.bot} onSaved={(bot) => setData({ ...data, bot })} />
-        <RulesCard rules={data.rules} onChange={(rules) => setData({ ...data, rules })} />
+        <RulesCard rules={data.rules} templates={data.templates} onChange={(rules) => setData({ ...data, rules })} />
       </div>
       <aside className="min-w-0">
         <div className="xl:sticky xl:top-0">
@@ -130,6 +149,7 @@ function ConnectionCard({ data, onChange, onDisconnect }: { data: Data; onChange
             </div>
             <Button variant="ghost" size="sm" onClick={disconnect}>Desconectar</Button>
           </div>
+          <UsageBar usage={data.usage} />
           <WebhookInfo webhook={data.webhook} />
         </div>
       ) : (
@@ -157,6 +177,183 @@ function ConnectionCard({ data, onChange, onDisconnect }: { data: Data; onChange
         </form>
       )}
     </Card>
+  );
+}
+
+/** Mensajes enviados este mes frente a los 1.000 gratis de Meta (a partir del 1.001 se cobran). */
+function UsageBar({ usage }: { usage: Data["usage"] }) {
+  const pct = Math.min(100, Math.round((usage.month_sent / usage.free_limit) * 100));
+  const color = pct >= 100 ? "bg-error" : pct >= 80 ? "bg-[#e5c26b]" : "bg-[#25D366]";
+  return (
+    <div className="space-y-1.5 rounded-xl border border-border p-3">
+      <div className="flex items-baseline justify-between gap-2 text-sm">
+        <span className="font-medium">Mensajes enviados este mes</span>
+        <span className="tabular-nums text-muted-foreground">
+          {usage.month_sent.toLocaleString("es-DO")} / {usage.free_limit.toLocaleString("es-DO")} gratis
+        </span>
+      </div>
+      <div className="h-1.5 overflow-hidden rounded-full bg-muted" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100} aria-label="Uso de mensajes gratis">
+        <div className={`h-full ${color}`} style={{ width: `${pct}%` }} />
+      </div>
+      <p className="text-[11px] text-muted-foreground">
+        {pct >= 100
+          ? "Superaste los mensajes gratis: Meta cobra cada respuesta adicional este mes."
+          : pct >= 80
+            ? "Te acercas al límite gratis. El bot ya ahorra mensajes (no responde a «gracias» ni repite el menú)."
+            : "Meta regala 1.000 respuestas al mes por número. Los chats que llegan desde anuncios «clic a WhatsApp» son gratis durante 7 días."}{" "}
+        Cuenta aproximada: Meta mide el mes en la zona horaria de tu cuenta.
+      </p>
+    </div>
+  );
+}
+
+// ── Conversaciones ───────────────────────────────────────────────────────
+
+const when = (iso: string) => new Date(iso).toLocaleString("es-DO", { dateStyle: "short", timeStyle: "short" });
+
+function ConversationsCard() {
+  const [list, setList] = useState<Contact[] | null>(null);
+  // Las notificaciones enlazan aquí con ?chat=ID para abrir ese chat. Se monta tras cargar datos, así que window existe.
+  const [open, setOpen] = useState<number | null>(() => Number(new URLSearchParams(window.location.search).get("chat")) || null);
+
+  const loadList = useCallback(() => {
+    api<Contact[]>("/whatsapp/conversations").then(setList).catch(() => setList([]));
+  }, []);
+
+  useEffect(() => {
+    loadList();
+    const t = setInterval(loadList, 30000);
+    return () => clearInterval(t);
+  }, [loadList]);
+
+  return (
+    <Card title="Conversaciones">
+      {list === null ? (
+        <div className="h-20 animate-pulse rounded-xl bg-muted" />
+      ) : list.length === 0 ? (
+        <p className="rounded-xl bg-background p-4 text-center text-sm text-muted-foreground">Aún no hay chats. Aquí verás lo que te escriben los clientes.</p>
+      ) : (
+        <ul className="max-h-72 space-y-1 overflow-y-auto">
+          {list.map((c) => (
+            <li key={c.id}>
+              <button
+                type="button"
+                onClick={() => setOpen(open === c.id ? null : c.id)}
+                aria-expanded={open === c.id}
+                className={`flex w-full items-start gap-3 rounded-xl p-2.5 text-left hover:bg-muted ${open === c.id ? "bg-muted" : "bg-background"}`}
+              >
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-center gap-2">
+                    <span className="truncate text-sm font-medium">{c.name || c.phone || "Cliente"}</span>
+                    {c.handoff_at ? (
+                      <span className="shrink-0 rounded-full bg-[#f0716a]/15 px-2 text-[11px] text-[#f0716a]">Pidió una persona</span>
+                    ) : c.paused ? (
+                      <span className="shrink-0 rounded-full bg-muted px-2 text-[11px] text-muted-foreground">Bot en pausa</span>
+                    ) : null}
+                  </span>
+                  <span className="block truncate text-xs text-muted-foreground">
+                    {c.last_message ? `${c.last_message.author === "customer" ? "" : c.last_message.author === "bot" ? "Bot: " : "Tú: "}${c.last_message.body}` : ""}
+                  </span>
+                </span>
+                {c.last_inbound_at && <span className="shrink-0 text-[11px] text-muted-foreground">{when(c.last_inbound_at)}</span>}
+              </button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {open !== null && <Thread key={open} id={open} onChanged={loadList} />}
+    </Card>
+  );
+}
+
+function Thread({ id, onChanged }: { id: number; onChanged: () => void }) {
+  const toast = useToast();
+  const [data, setData] = useState<{ contact: Contact; messages: Msg[] } | null>(null);
+  const [canReply, setCanReply] = useState(true);
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const end = useRef<HTMLDivElement>(null);
+
+  const show = useCallback((d: { contact: Contact; messages: Msg[] }) => {
+    setData(d);
+    // WhatsApp solo deja escribir texto libre dentro de las 24 h desde el último mensaje del cliente.
+    setCanReply(!!d.contact.last_inbound_at && Date.now() - new Date(d.contact.last_inbound_at).getTime() < 24 * 3600 * 1000);
+  }, []);
+
+  useEffect(() => {
+    const load = () => api<{ contact: Contact; messages: Msg[] }>(`/whatsapp/conversations/${id}`).then(show).catch(() => {});
+    void load();
+    const t = setInterval(load, 15000);
+    return () => clearInterval(t);
+  }, [id, show]);
+
+  useEffect(() => end.current?.scrollIntoView({ block: "end" }), [data?.messages.length]);
+
+  async function send(e: FormEvent) {
+    e.preventDefault();
+    if (!text.trim()) return;
+    setBusy(true);
+    try {
+      show(await api<{ contact: Contact; messages: Msg[] }>(`/whatsapp/conversations/${id}/reply`, { method: "POST", body: { text } }));
+      setText("");
+      onChanged();
+    } catch (err) {
+      toast("error", "No se pudo enviar", err instanceof Error ? err.message : undefined);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function resume() {
+    try {
+      const contact = await api<Contact>(`/whatsapp/conversations/${id}/resume`, { method: "POST" });
+      setData((d) => (d ? { ...d, contact } : d));
+      onChanged();
+      toast("success", "El bot vuelve a responder este chat");
+    } catch (err) {
+      toast("error", "No se pudo reactivar el bot", err instanceof Error ? err.message : undefined);
+    }
+  }
+
+  if (!data) return <div className="mt-3 h-40 animate-pulse rounded-xl bg-muted" />;
+  const c = data.contact;
+
+  return (
+    <div className="mt-3 space-y-2 rounded-xl border border-border p-3">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <p className="text-sm font-medium">
+          {c.name || "Cliente"} {c.phone && <span className="font-normal text-muted-foreground">· {c.phone}</span>}
+        </p>
+        {(c.paused || c.handoff_at) && (
+          <Button size="sm" variant="ghost" onClick={resume}>
+            <Bot className="size-3.5" /> Devolver al bot
+          </Button>
+        )}
+      </div>
+      <div className="flex max-h-80 flex-col gap-1.5 overflow-y-auto rounded-xl bg-[#0b141a] p-3">
+        {data.messages.map((m) => (
+          <div
+            key={m.id}
+            className={`max-w-[85%] whitespace-pre-line rounded-xl px-3 py-1.5 text-[13px] leading-snug text-white ${m.author === "customer" ? "bg-[#202c33]" : "ml-auto bg-[#005c4b]"}`}
+          >
+            {m.author === "bot" && <span className="block text-[10px] text-white/50">Bot</span>}
+            {m.body}
+            <span className="block text-right text-[10px] text-white/40">{when(m.created_at)}</span>
+          </div>
+        ))}
+        <div ref={end} />
+      </div>
+      {canReply ? (
+        <form onSubmit={send} className="flex gap-2">
+          <Textarea rows={2} maxLength={4096} value={text} onChange={(e) => setText(e.target.value)} placeholder="Responder como persona (el bot queda en pausa)" aria-label="Respuesta al cliente" />
+          <Button type="submit" disabled={busy || !text.trim()} aria-label="Enviar respuesta">
+            <Send className="size-4" />
+          </Button>
+        </form>
+      ) : (
+        <p className="text-xs text-muted-foreground">Pasaron más de 24 h desde su último mensaje: WhatsApp no permite escribirle hasta que el cliente vuelva a escribir.</p>
+      )}
+    </div>
   );
 }
 
@@ -255,8 +452,12 @@ function BotCard({ bot, onSaved }: { bot: BotConfig; onSaved: (b: BotConfig) => 
           <Switch checked={form.enabled} disabled={busy} onCheckedChange={(v) => save({ enabled: v })} aria-label="Activar bot" />
         </label>
 
+        <p className="rounded-xl bg-background p-3 text-xs text-muted-foreground">
+          Escribe <code>{"{nombre}"}</code> en cualquier texto para usar el nombre del cliente («¡Hola, {"{nombre}"}!»). Para ahorrar mensajes, el bot no
+          responde a «gracias», «ok» ni stickers, y tras 2 «no entendí» seguidos pasa el chat a una persona.
+        </p>
         {text("welcome_text", "Bienvenida", "Al primer mensaje (o tras 24 h sin escribir). Se muestran tus reglas como menú.")}
-        {text("fallback_text", "Cuando no entiende", "Si el mensaje no coincide con ninguna regla. También muestra el menú.")}
+        {text("fallback_text", "Cuando no entiende", "Si el mensaje no coincide con ninguna regla. También muestra el menú. A la tercera vez, pasa con una persona.")}
 
         <div className="space-y-2">
           <Label>Horario de atención humana</Label>
@@ -284,7 +485,7 @@ function BotCard({ bot, onSaved }: { bot: BotConfig; onSaved: (b: BotConfig) => 
             })}
           </div>
         </div>
-        {text("away_text", "Aviso fuera de horario", "Se envía junto con la respuesta del bot.")}
+        {text("away_text", "Aviso fuera de horario", "Va dentro del mismo mensaje que la respuesta del bot (un solo mensaje cobrado).")}
 
         <div className="grid gap-3 sm:grid-cols-[1fr_140px]">
           <div className="space-y-1.5">
@@ -306,10 +507,29 @@ function BotCard({ bot, onSaved }: { bot: BotConfig; onSaved: (b: BotConfig) => 
 
 // ── Reglas ───────────────────────────────────────────────────────────────
 
-function RulesCard({ rules, onChange }: { rules: Rule[]; onChange: (r: Rule[]) => void }) {
+function RulesCard({ rules, templates, onChange }: { rules: Rule[]; templates: Template[]; onChange: (r: Rule[]) => void }) {
   const toast = useToast();
   const confirm = useConfirm();
   const [editing, setEditing] = useState<Rule | "new" | null>(null);
+  const [template, setTemplate] = useState("");
+
+  async function applyTemplate() {
+    const t = templates.find((x) => x.key === template);
+    if (!t) return;
+    const ok = await confirm({
+      title: `¿Usar la plantilla «${t.label}»?`,
+      description: `Se añaden estas respuestas: ${t.rules.join(", ")}. Las que ya tengas con el mismo nombre no se tocan. Luego completa los datos entre [corchetes].`,
+      confirmLabel: "Añadir respuestas",
+    });
+    if (!ok) return;
+    try {
+      onChange(await api<Rule[]>("/whatsapp/rules/template", { method: "POST", body: { template } }));
+      setTemplate("");
+      toast("success", "Plantilla añadida", "Edita cada respuesta y cambia los [corchetes] por tus datos.");
+    } catch (e) {
+      toast("error", "No se pudo añadir la plantilla", e instanceof Error ? e.message : undefined);
+    }
+  }
 
   async function remove(rule: Rule) {
     const ok = await confirm({ title: `¿Eliminar «${rule.name}»?`, description: "El bot dejará de usar esta respuesta.", confirmLabel: "Eliminar", destructive: true });
@@ -337,6 +557,16 @@ function RulesCard({ rules, onChange }: { rules: Rule[]; onChange: (r: Rule[]) =
         Cada regla es una opción del menú y una respuesta. Se activa si el mensaje contiene una palabra clave o el nombre de la regla, o si el cliente
         pulsa su botón. Con 1-3 reglas el menú son botones; con 4-10, una lista.
       </p>
+      <div className="mb-3 flex flex-wrap items-center gap-2 rounded-xl bg-background p-3">
+        <Label htmlFor="wa-template" className="text-sm">Empezar con una plantilla</Label>
+        <select id="wa-template" className="ui-control w-auto py-1" value={template} onChange={(e) => setTemplate(e.target.value)}>
+          <option value="">Elige tu tipo de negocio…</option>
+          {templates.map((t) => (
+            <option key={t.key} value={t.key}>{t.label}</option>
+          ))}
+        </select>
+        <Button size="sm" variant="ghost" disabled={!template} onClick={applyTemplate}>Añadir</Button>
+      </div>
       {editing === "new" && <RuleForm onCancel={() => setEditing(null)} onSaved={(r) => { onChange([...rules, r]); setEditing(null); }} />}
       {rules.length === 0 && editing !== "new" ? (
         <p className="rounded-xl bg-background p-4 text-center text-sm text-muted-foreground">
@@ -377,6 +607,7 @@ function RuleForm({ rule, onCancel, onSaved }: { rule?: Rule; onCancel: () => vo
   const [keywords, setKeywords] = useState((rule?.keywords ?? []).join(", "));
   const [reply, setReply] = useState(rule?.reply_text ?? "");
   const [buttons, setButtons] = useState((rule?.buttons ?? []).join(", "));
+  const [media, setMedia] = useState(rule?.media_url ?? "");
   const [busy, setBusy] = useState(false);
 
   async function submit(e: FormEvent) {
@@ -388,7 +619,7 @@ function RuleForm({ rule, onCancel, onSaved }: { rule?: Rule; onCancel: () => vo
     }
     setBusy(true);
     try {
-      const body = { name: name.trim(), keywords: list(keywords), reply_text: reply.trim(), buttons: btns };
+      const body = { name: name.trim(), keywords: list(keywords), reply_text: reply.trim(), buttons: btns, media_url: media.trim() || null };
       onSaved(rule ? await api<Rule>(`/whatsapp/rules/${rule.id}`, { method: "PATCH", body }) : await api<Rule>("/whatsapp/rules", { method: "POST", body }));
     } catch (err) {
       toast("error", "No se pudo guardar", err instanceof Error ? err.message : undefined);
@@ -417,6 +648,11 @@ function RuleForm({ rule, onCancel, onSaved }: { rule?: Rule; onCancel: () => vo
         <Label htmlFor="r-btn">Botones de seguimiento (opcional, hasta 3)</Label>
         <Input id="r-btn" value={buttons} onChange={(e) => setButtons(e.target.value)} placeholder="Comprar, Hablar con asesor" />
         <p className="text-[11px] text-muted-foreground">Si un botón tiene el nombre de otra regla (o «asesor»), al pulsarlo el bot responde con esa regla.</p>
+      </div>
+      <div className="space-y-1.5">
+        <Label>Imagen o PDF (opcional)</Label>
+        <ImageUpload value={media} onChange={setMedia} label="imagen" />
+        <p className="text-[11px] text-muted-foreground">Sube una imagen o pega el enlace público (https) de una imagen o un PDF, por ejemplo tu menú o catálogo. Va en el mismo mensaje que la respuesta.</p>
       </div>
       <div className="flex gap-2">
         <Button type="submit" size="sm" disabled={busy}>{busy ? "Guardando…" : "Guardar"}</Button>
@@ -496,13 +732,26 @@ function Bubble({ line, onPick }: { line: ChatLine; onPick: (title: string, id: 
   const r = line.reply;
   if (!r) return <div className={base}>{line.text}</div>;
   if (r.type === "text") return <div className={base}>{r.text.body}</div>;
+  if (r.type === "image" || r.type === "document") {
+    return (
+      <div className={base}>
+        <Attachment kind={r.type} media={r.type === "image" ? r.image : r.document} />
+        {(r.type === "image" ? r.image : r.document).caption}
+      </div>
+    );
+  }
 
   const options = r.interactive.type === "button"
     ? (r.interactive.action.buttons ?? []).map((b) => b.reply)
     : (r.interactive.action.sections?.[0]?.rows ?? []);
+  const header = r.interactive.header;
+  const headerMedia = header?.type === "image" ? header.image : header?.document;
   return (
     <div className="max-w-[85%] space-y-1">
-      <div className={`${base} max-w-full`}>{r.interactive.body.text}</div>
+      <div className={`${base} max-w-full`}>
+        {header && headerMedia && <Attachment kind={header.type} media={headerMedia} />}
+        {r.interactive.body.text}
+      </div>
       <div className="space-y-1">
         {options.map((o) => (
           <button key={o.id} type="button" onClick={() => onPick(o.title, o.id)} className="block w-full rounded-xl bg-[#202c33] px-3 py-1.5 text-center text-[13px] text-[#53bdeb] hover:bg-[#2a3942]">
@@ -511,5 +760,18 @@ function Bubble({ line, onPick }: { line: ChatLine; onPick: (title: string, id: 
         ))}
       </div>
     </div>
+  );
+}
+
+function Attachment({ kind, media }: { kind: "image" | "document"; media: Media }) {
+  if (kind === "image") {
+    // eslint-disable-next-line @next/next/no-img-element -- vista previa de una URL externa cualquiera
+    return <img src={media.link} alt="" className="mb-1.5 max-h-48 w-full rounded-lg object-cover" />;
+  }
+  return (
+    <a href={media.link} target="_blank" rel="noreferrer" className="mb-1.5 flex items-center gap-2 rounded-lg bg-black/20 p-2 text-[#53bdeb]">
+      <FileText className="size-4 shrink-0" />
+      <span className="truncate">{media.filename || "documento.pdf"}</span>
+    </a>
   );
 }

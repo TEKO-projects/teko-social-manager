@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { AlertCircle, AlertTriangle, Bell, CalendarClock, CheckCircle2, Link2, RefreshCw } from "lucide-react";
+import { AlertCircle, AlertTriangle, Bell, CalendarClock, CheckCircle2, Link2, MessageCircle, RefreshCw } from "lucide-react";
 import { api } from "@/lib/api";
 import { useAuth } from "@/context/AuthContext";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -12,6 +12,8 @@ type Notice = { id: string; icon: typeof Bell; color: string; title: string; tex
 
 const SEEN_KEY = "teko_notif_seen";
 const DAY = 24 * 60 * 60 * 1000;
+
+type WaChat = { id: number; name: string | null; phone: string | null; handoff_at: string | null; last_message?: { body: string } | null };
 
 function readSeen(): string[] {
   try {
@@ -59,14 +61,20 @@ export default function NotificationBell() {
   const { status } = useAuth();
   const [posts, setPosts] = useState<ScheduledPost[]>([]);
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
+  const [waChats, setWaChats] = useState<WaChat[]>([]);
   const [seen, setSeen] = useState<string[]>(() => (typeof window === "undefined" ? [] : readSeen()));
   const [now, setNow] = useState(0); // se fija al refrescar: así el render no depende del reloj
 
   const refresh = useCallback(() => {
-    Promise.all([api<ScheduledPost[]>("/scheduled-posts"), api<Campaign[]>("/campaigns").catch(() => [] as Campaign[])])
-      .then(([p, c]) => {
+    Promise.all([
+      api<ScheduledPost[]>("/scheduled-posts"),
+      api<Campaign[]>("/campaigns").catch(() => [] as Campaign[]),
+      api<WaChat[]>("/whatsapp/conversations").catch(() => [] as WaChat[]),
+    ])
+      .then(([p, c, w]) => {
         setPosts(p);
         setCampaigns(c);
+        setWaChats(w);
         setNow(Date.now());
       })
       .catch(() => {});
@@ -83,6 +91,13 @@ export default function NotificationBell() {
 
     if (status && !status.instagram.connected && !status.facebook.connected) {
       out.push({ id: "connect", icon: Link2, color: "#d9a47a", title: "Conecta tus cuentas", text: "Enlaza Instagram o Facebook para publicar y ver tus mensajes.", at: now, href: "/settings" });
+    }
+
+    // Clientes de WhatsApp que pidieron una persona y nadie les ha respondido.
+    for (const w of waChats) {
+      if (w.handoff_at) {
+        out.push({ id: `wa-handoff-${w.id}-${w.handoff_at}`, icon: MessageCircle, color: "#25D366", title: `${w.name || w.phone || "Un cliente"} quiere hablar con una persona`, text: w.last_message?.body || "Respóndele desde el bot de WhatsApp.", at: new Date(w.handoff_at).getTime(), href: `/whatsapp?chat=${w.id}` });
+      }
     }
 
     for (const p of posts) {
@@ -116,7 +131,7 @@ export default function NotificationBell() {
       }
     }
     return out.sort((a, b) => b.at - a.at).slice(0, 15);
-  }, [posts, campaigns, status, now]);
+  }, [posts, campaigns, waChats, status, now]);
 
   const unread = notices.filter((n) => !seen.includes(n.id)).length;
 

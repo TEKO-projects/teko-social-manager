@@ -6,6 +6,7 @@ use App\Models\SocialCredential;
 use App\Models\User;
 use App\Models\WhatsappBot;
 use App\Models\WhatsappContact;
+use App\Models\WhatsappMessage;
 use App\Models\WhatsappRule;
 use App\Services\WhatsappBotEngine;
 use Carbon\CarbonImmutable;
@@ -48,7 +49,88 @@ class WhatsappController extends Controller
             'webhook' => ['url' => url('/api/whatsapp/webhook'), 'verify_token' => self::verifyToken()],
             'bot' => $this->bot($user),
             'rules' => WhatsappRule::where('user_id', $user->id)->orderBy('position')->orderBy('id')->get(),
+            'templates' => collect(WhatsappBotEngine::TEMPLATES)->map(fn ($t, $key) => ['key' => $key, 'label' => $t['label'], 'rules' => array_column($t['rules'], 'name')])->values(),
+            // Meta regala 1.000 mensajes de servicio al mes por número (desde oct-2026); el resto se cobra.
+            'usage' => [
+                'month_sent' => WhatsappMessage::where('user_id', $user->id)->where('author', '!=', 'customer')->where('created_at', '>=', now()->startOfMonth())->count(),
+                'free_limit' => 1000,
+            ],
         ]);
+    }
+
+    /** Crea las reglas de una plantilla; las que ya existen con el mismo nombre no se duplican. */
+    public function applyTemplate(Request $request): JsonResponse
+    {
+        $key = $request->validate(['template' => ['required', 'in:' . implode(',', array_keys(WhatsappBotEngine::TEMPLATES))]])['template'];
+        $userId = $request->user()->id;
+        $existing = WhatsappRule::where('user_id', $userId)->pluck('name')->map(fn ($n) => WhatsappBotEngine::normalize($n))->all();
+        $position = (int) WhatsappRule::where('user_id', $userId)->max('position');
+
+        foreach (WhatsappBotEngine::TEMPLATES[$key]['rules'] as $r) {
+            if (!in_array(WhatsappBotEngine::normalize($r['name']), $existing, true)) {
+                WhatsappRule::create($r + ['user_id' => $userId, 'position' => ++$position]);
+            }
+        }
+
+        return response()->json(WhatsappRule::where('user_id', $userId)->orderBy('position')->orderBy('id')->get());
+    }
+
+    // ── Bandeja: ver los chats y responder como persona ─────────────────────
+
+    public function conversations(Request $request): JsonResponse
+    {
+        $contacts = WhatsappContact::where('user_id', $request->user()->id)->whereNotNull('last_inbound_at')
+            ->orderByDesc('last_inbound_at')->limit(50)->get();
+        $last = WhatsappMessage::whereIn('id', WhatsappMessage::selectRaw('max(id)')->whereIn('whatsapp_contact_id', $contacts->pluck('id'))->groupBy('whatsapp_contact_id'))
+            ->get()->keyBy('whatsapp_contact_id');
+
+        return response()->json($contacts->map(fn (WhatsappContact $c) => $this->contactJson($c) + [
+            'last_message' => $last->get($c->id)?->only(['author', 'body', 'created_at']),
+        ]));
+    }
+
+    public function messages(Request $request, WhatsappContact $contact): JsonResponse
+    {
+        abort_unless($contact->user_id === $request->user()->id, 404);
+
+        return response()->json([
+            'contact' => $this->contactJson($contact),
+            'messages' => WhatsappMessage::where('whatsapp_contact_id', $contact->id)->latest('id')->limit(100)->get(['id', 'author', 'body', 'created_at'])->reverse()->values(),
+        ]);
+    }
+
+    /** Respuesta escrita por una persona desde Teko. El bot sigue en pausa mientras la persona atiende. */
+    public function reply(Request $request, WhatsappContact $contact): JsonResponse
+    {
+        abort_unless($contact->user_id === $request->user()->id, 404);
+        $text = trim($request->validate(['text' => 'required|string|max:4096'])['text']);
+        // Fuera de las 24 h desde el último mensaje del cliente, Meta solo admite plantillas aprobadas.
+        if (!$contact->last_inbound_at || $contact->last_inbound_at->lt(now()->subDay())) {
+            return response()->json(['error' => 'Pasaron más de 24 h desde el último mensaje del cliente: WhatsApp no permite responderle con texto libre hasta que vuelva a escribir.'], 422);
+        }
+        $cred = $request->user()->socialCredential('whatsapp');
+        if (!$cred) {
+            return response()->json(['error' => 'WhatsApp no está conectado.'], 422);
+        }
+        $error = $this->send($cred, $contact->wa_id, ['type' => 'text', 'text' => ['body' => $text]]);
+        if ($error) {
+            return response()->json(['error' => 'Meta rechazó el mensaje: ' . $error], 422);
+        }
+
+        WhatsappMessage::create(['user_id' => $contact->user_id, 'whatsapp_contact_id' => $contact->id, 'author' => 'human', 'body' => $text]);
+        $minutes = max(5, (int) (WhatsappBot::where('user_id', $contact->user_id)->value('handoff_minutes') ?? 120));
+        $contact->fill(['handoff_at' => null, 'paused_until' => now()->addMinutes($minutes)])->save();
+
+        return $this->messages($request, $contact);
+    }
+
+    /** Devuelve el chat al bot: quita la pausa y el aviso de "pidió una persona". */
+    public function resume(Request $request, WhatsappContact $contact): JsonResponse
+    {
+        abort_unless($contact->user_id === $request->user()->id, 404);
+        $contact->fill(['handoff_at' => null, 'paused_until' => null, 'fallback_count' => 0])->save();
+
+        return response()->json($this->contactJson($contact));
     }
 
     public function connect(Request $request): JsonResponse
@@ -211,9 +293,6 @@ class WhatsappController extends Controller
         }
         $user = User::find($cred->user_id);
         $bot = $this->bot($user);
-        if (!$bot['enabled']) {
-            return;
-        }
         // Los contactos se indexan por teléfono (`wa_id`) o, si falta, por BSUID (`user_id`).
         $names = collect($value['contacts'] ?? [])->mapWithKeys(fn ($c) => [(string) ($c['wa_id'] ?? $c['user_id'] ?? '') => $c['profile']['name'] ?? null]);
 
@@ -229,7 +308,8 @@ class WhatsappController extends Controller
                 Log::warning('WhatsApp inbound sin remitente: msg=' . json_encode(array_keys($msg)));
                 continue;
             }
-            $incoming = match ($msg['type'] ?? '') {
+            $type = (string) ($msg['type'] ?? '');
+            $incoming = match ($type) {
                 'text' => ['text' => $msg['text']['body'] ?? ''],
                 'interactive' => [
                     'text' => $msg['interactive']['button_reply']['title'] ?? $msg['interactive']['list_reply']['title'] ?? '',
@@ -240,31 +320,72 @@ class WhatsappController extends Controller
             };
 
             $contact = WhatsappContact::firstOrCreate(['user_id' => $user->id, 'wa_id' => $from]);
+            $contact->name = $names[$from] ?? $contact->name;
+            WhatsappMessage::create([
+                'user_id' => $user->id, 'whatsapp_contact_id' => $contact->id, 'author' => 'customer',
+                'body' => ($incoming['text'] ?? '') !== '' ? $incoming['text'] : '[' . ($type ?: 'mensaje') . ']',
+            ]);
+            // Bot pausado: el chat igual queda en la bandeja para responderlo a mano.
+            if (!$bot['enabled']) {
+                $contact->fill(['last_inbound_at' => now()])->save();
+                continue;
+            }
             $state = [
                 'welcomed_at' => $contact->welcomed_at?->toIso8601String(),
                 'last_away_at' => $contact->last_away_at?->toIso8601String(),
                 'paused_until' => $contact->paused_until?->toIso8601String(),
+                'fallbacks' => $contact->fallback_count,
+                'name' => $contact->name,
             ];
             $result = WhatsappBotEngine::decide($bot, $this->activeRules($user->id), $state, $incoming, CarbonImmutable::now());
 
             foreach ($result['replies'] as $reply) {
-                $res = Http::timeout(15)->withToken($cred->access_token)->post("{$this->graph()}/{$phoneId}/messages", [
-                    'messaging_product' => 'whatsapp',
-                    'recipient_type' => 'individual',
-                ] + ($phone !== '' ? ['to' => $phone] : ['recipient' => $from]) + $reply);
-                if ($res->failed()) {
-                    Log::warning('WhatsApp send failed: ' . $res->body());
+                if (!$this->send($cred, $from, $reply)) {
+                    WhatsappMessage::create(['user_id' => $user->id, 'whatsapp_contact_id' => $contact->id, 'author' => 'bot', 'body' => WhatsappBotEngine::bodyOf($reply)]);
                 }
             }
 
             $contact->fill([
-                'name' => $names[$from] ?? $contact->name,
                 'last_inbound_at' => now(),
                 'welcomed_at' => $result['state']['welcomed_at'] ?? null,
                 'last_away_at' => $result['state']['last_away_at'] ?? null,
                 'paused_until' => $result['state']['paused_until'] ?? null,
+                'fallback_count' => $result['state']['fallbacks'] ?? 0,
+                'handoff_at' => $result['matched'] === 'handoff' ? now() : $contact->handoff_at,
             ])->save();
         }
+    }
+
+    /**
+     * Envía un mensaje. Los teléfonos van en `to`; los BSUID ("US.1234…", cuando el cliente oculta su número) en `recipient`.
+     * Devuelve null si salió bien, o el error de Meta.
+     */
+    private function send(SocialCredential $cred, string $waId, array $payload): ?string
+    {
+        $res = Http::timeout(15)->withToken($cred->access_token)->post("{$this->graph()}/{$cred->meta_user_id}/messages", [
+            'messaging_product' => 'whatsapp',
+            'recipient_type' => 'individual',
+        ] + (ctype_digit($waId) ? ['to' => $waId] : ['recipient' => $waId]) + $payload);
+        if ($res->failed()) {
+            Log::warning('WhatsApp send failed: ' . $res->body());
+
+            return (string) ($res->json('error.message') ?? 'error desconocido');
+        }
+
+        return null;
+    }
+
+    private function contactJson(WhatsappContact $c): array
+    {
+        return [
+            'id' => $c->id,
+            'name' => $c->name,
+            // Solo se muestra el teléfono; el BSUID es un identificador interno sin valor para el usuario.
+            'phone' => ctype_digit($c->wa_id) ? '+' . $c->wa_id : null,
+            'last_inbound_at' => $c->last_inbound_at,
+            'paused' => (bool) $c->paused_until?->isFuture(),
+            'handoff_at' => $c->handoff_at,
+        ];
     }
 
     // ── Utilidades ─────────────────────────────────────────────────────────
@@ -304,6 +425,8 @@ class WhatsappController extends Controller
             'reply_text' => "$req|string|max:1024",
             'buttons' => 'nullable|array|max:3',
             'buttons.*' => 'string|max:20',
+            // Meta descarga el archivo desde esta URL: debe ser pública y https (imagen o PDF).
+            'media_url' => ['nullable', 'url', 'starts_with:https://', 'max:500'],
             'position' => 'integer|min:0',
         ]);
     }

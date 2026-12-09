@@ -47,6 +47,11 @@ Route::middleware('auth:sanctum')->group(function () {
     Route::post('/whatsapp/rules', [WhatsappController::class, 'storeRule']);
     Route::patch('/whatsapp/rules/{rule}', [WhatsappController::class, 'updateRule']);
     Route::delete('/whatsapp/rules/{rule}', [WhatsappController::class, 'destroyRule']);
+    Route::post('/whatsapp/rules/template', [WhatsappController::class, 'applyTemplate']);
+    Route::get('/whatsapp/conversations', [WhatsappController::class, 'conversations']);
+    Route::get('/whatsapp/conversations/{contact}', [WhatsappController::class, 'messages']);
+    Route::post('/whatsapp/conversations/{contact}/reply', [WhatsappController::class, 'reply'])->middleware('throttle:60,1');
+    Route::post('/whatsapp/conversations/{contact}/resume', [WhatsappController::class, 'resume']);
     Route::get('/mcp/tokens', [McpController::class, 'tokens']);
     Route::post('/mcp/tokens', [McpController::class, 'createToken']);
     Route::delete('/mcp/tokens/{id}', [McpController::class, 'revokeToken']);
