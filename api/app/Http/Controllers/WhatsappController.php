@@ -222,6 +222,11 @@ class WhatsappController extends Controller
                 continue;
             }
             $from = (string) ($msg['from'] ?? '');
+            if ($from === '') {
+                // Meta entregó el mensaje sin número de remitente: solo se registran los nombres de campo (sin datos personales).
+                Log::warning('WhatsApp inbound sin "from": msg=' . json_encode(array_keys($msg)) . ' contact=' . json_encode(array_keys($value['contacts'][0] ?? [])));
+                continue;
+            }
             $incoming = match ($msg['type'] ?? '') {
                 'text' => ['text' => $msg['text']['body'] ?? ''],
                 'interactive' => [
