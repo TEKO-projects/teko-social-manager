@@ -15,6 +15,8 @@ class WhatsappBotEngine
     public const WELCOME_AGAIN_HOURS = 24; // volver a saludar tras un día sin escribir
     public const AWAY_EVERY_HOURS = 12;    // no repetir el aviso de fuera de horario en cada mensaje
     public const MAX_FALLBACKS = 2;        // tras 2 "no entendí" seguidos, el siguiente pasa con una persona
+    public const MENU_SIZE = 9;            // opciones del menú; la 10.ª fila de la lista es siempre "Hablar con un asesor"
+    public const MENU_WORDS = ['menu', 'menu principal', 'opciones', 'ver opciones', 'inicio', 'volver', 'ayuda', 'hola'];
 
     /** Cierres de conversación: no se contestan (desde oct-2026 cada respuesta cuenta para el cobro de Meta). */
     public const ACKS = ['gracias', 'muchas gracias', 'mil gracias', 'ok', 'okay', 'oki', 'okey', 'vale', 'listo', 'perfecto', 'dale', 'bien',
@@ -22,7 +24,7 @@ class WhatsappBotEngine
 
     public const DEFAULTS = [
         'welcome_text' => "¡Hola! 👋 Gracias por escribirnos. ¿En qué te podemos ayudar? Elige una opción o escribe *asesor* para hablar con una persona.",
-        'fallback_text' => 'No entendí tu mensaje. Elige una opción o escribe *asesor* para hablar con una persona.',
+        'fallback_text' => 'No entendí tu mensaje 🙈. Elige una de estas opciones (o escribe su número):',
         'away_text' => 'Ahora mismo estamos fuera de horario. Te respondemos en cuanto volvamos; mientras tanto, el asistente puede ayudarte.',
         'handoff_text' => 'Te paso con una persona del equipo. Te escribiremos en breve. 🙌',
         'handoff_keywords' => ['asesor', 'agente', 'humano', 'persona'],
@@ -80,7 +82,13 @@ class WhatsappBotEngine
             return self::handoff($bot, $state, $now, $name);
         }
 
-        $rule = self::findRule($rules, $norm, $replyId);
+        // El cliente puede escribir el número de la opción del menú ("2"); el número siguiente a la última es el asesor.
+        $menuRules = array_slice($rules, 0, self::MENU_SIZE);
+        if (preg_match('/^\d{1,2}$/', $norm) && (int) $norm === count($menuRules) + 1) {
+            return self::handoff($bot, $state, $now, $name);
+        }
+        $rule = preg_match('/^\d{1,2}$/', $norm) ? ($menuRules[(int) $norm - 1] ?? null) : self::findRule($rules, $norm, $replyId);
+        $wantsMenu = !$rule && ($replyId === 'menu' || in_array($norm, self::MENU_WORDS, true));
         $welcomed = $at($state['welcomed_at'] ?? null);
         $needsWelcome = !$welcomed || $welcomed->lessThan($now->subHours(self::WELCOME_AGAIN_HOURS));
 
@@ -89,7 +97,11 @@ class WhatsappBotEngine
             return ['replies' => [], 'state' => $state, 'matched' => 'ack'];
         }
 
-        if ($rule) {
+        if ($wantsMenu && !$needsWelcome) {
+            $reply = self::menu('¿En qué más te puedo ayudar, {nombre}? Elige una opción 👇', $rules);
+            $matched = 'menu';
+            $state['fallbacks'] = 0;
+        } elseif ($rule) {
             $reply = self::ruleReply($rule);
             $matched = 'rule:' . $rule['id'];
             $state['fallbacks'] = 0;
@@ -176,7 +188,7 @@ class WhatsappBotEngine
     private static function ruleReply(array $rule): array
     {
         $media = trim((string) ($rule['media_url'] ?? ''));
-        $reply = self::withButtons($rule['reply_text'], $rule['buttons'] ?? []);
+        $reply = self::withButtons($rule['reply_text'], $rule['buttons'] ?? [], withMenu: true);
         if ($media === '') {
             return $reply;
         }
@@ -252,42 +264,45 @@ class WhatsappBotEngine
         return ['type' => 'text', 'text' => ['body' => mb_substr($body, 0, 4096)]];
     }
 
-    private static function withButtons(string $body, array $buttons): array
+    /** Con $withMenu, si queda hueco se añade «Ver opciones»: el cliente nunca se queda sin un botón para seguir. */
+    private static function withButtons(string $body, array $buttons, bool $withMenu = false): array
     {
-        $buttons = array_values(array_filter(array_map('trim', $buttons)));
-        if (!$buttons) {
+        $buttons = array_slice(array_values(array_filter(array_map('trim', $buttons))), 0, 3);
+        $rows = array_map(fn ($b, $i) => ['id' => "btn:$i", 'title' => mb_substr($b, 0, 20)], $buttons, array_keys($buttons));
+        if ($withMenu && count($rows) < 3) {
+            $rows[] = ['id' => 'menu', 'title' => 'Ver opciones'];
+        }
+        if (!$rows) {
             return self::textMsg($body);
         }
 
         return ['type' => 'interactive', 'interactive' => [
             'type' => 'button',
             'body' => ['text' => mb_substr($body, 0, 1024)],
-            'action' => ['buttons' => array_map(fn ($b, $i) => ['type' => 'reply', 'reply' => ['id' => "btn:$i", 'title' => mb_substr($b, 0, 20)]], array_slice($buttons, 0, 3), array_keys(array_slice($buttons, 0, 3)))],
+            'action' => ['buttons' => array_map(fn ($r) => ['type' => 'reply', 'reply' => $r], $rows)],
         ]];
     }
 
-    /** Menú con las reglas: botones si son 1-3, lista desplegable si son 4-10, solo texto si no hay. */
+    /**
+     * Menú de opciones; siempre incluye «Hablar con un asesor», así el cliente nunca queda atascado en "no entendí".
+     * Hasta 2 reglas: botones. Más: lista numerada (el cliente también puede escribir el número).
+     */
     private static function menu(string $body, array $rules): array
     {
-        $rules = array_slice($rules, 0, 10);
-        if (!$rules) {
-            return self::textMsg($body);
+        $rules = array_slice($rules, 0, self::MENU_SIZE);
+        if (count($rules) <= 2) {
+            $buttons = array_map(fn ($r) => ['type' => 'reply', 'reply' => ['id' => 'rule:' . $r['id'], 'title' => mb_substr($r['name'], 0, 20)]], $rules);
+            $buttons[] = ['type' => 'reply', 'reply' => ['id' => 'handoff', 'title' => 'Hablar con asesor']];
+
+            return ['type' => 'interactive', 'interactive' => ['type' => 'button', 'body' => ['text' => mb_substr($body, 0, 1024)], 'action' => ['buttons' => $buttons]]];
         }
-        if (count($rules) <= 3) {
-            return ['type' => 'interactive', 'interactive' => [
-                'type' => 'button',
-                'body' => ['text' => mb_substr($body, 0, 1024)],
-                'action' => ['buttons' => array_map(fn ($r) => ['type' => 'reply', 'reply' => ['id' => 'rule:' . $r['id'], 'title' => mb_substr($r['name'], 0, 20)]], $rules)],
-            ]];
-        }
+        $rows = array_map(fn ($r, $i) => ['id' => 'rule:' . $r['id'], 'title' => mb_substr(($i + 1) . '. ' . $r['name'], 0, 24)], $rules, array_keys($rules));
+        $rows[] = ['id' => 'handoff', 'title' => (count($rules) + 1) . '. Hablar con asesor'];
 
         return ['type' => 'interactive', 'interactive' => [
             'type' => 'list',
             'body' => ['text' => mb_substr($body, 0, 4096)],
-            'action' => [
-                'button' => 'Ver opciones',
-                'sections' => [['title' => 'Opciones', 'rows' => array_map(fn ($r) => ['id' => 'rule:' . $r['id'], 'title' => mb_substr($r['name'], 0, 24)], $rules)]],
-            ],
+            'action' => ['button' => 'Ver opciones', 'sections' => [['title' => 'Opciones', 'rows' => $rows]]],
         ]];
     }
 }

@@ -558,7 +558,8 @@ function RulesCard({ rules, templates, onChange }: { rules: Rule[]; templates: T
     <Card title="Respuestas automáticas" action={<Button size="sm" onClick={() => setEditing("new")}><Plus className="size-3.5" /> Nueva</Button>}>
       <p className="mb-3 text-sm text-muted-foreground">
         Cada regla es una opción del menú y una respuesta. Se activa si el mensaje contiene una palabra clave o el nombre de la regla, o si el cliente
-        pulsa su botón. Con 1-3 reglas el menú son botones; con 4-10, una lista.
+        pulsa su botón. Las 9 primeras forman el menú (botones si son 1-2, lista numerada si son más; el cliente también puede escribir el número), y
+        siempre se añade «Hablar con asesor». Cada respuesta incluye un botón «Ver opciones» para volver al menú.
       </p>
       <div className="mb-3 flex flex-wrap items-center gap-2 rounded-xl bg-background p-3">
         <Label htmlFor="wa-template" className="text-sm">Empezar con una plantilla</Label>
