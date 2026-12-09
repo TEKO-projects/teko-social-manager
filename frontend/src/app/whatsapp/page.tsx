@@ -287,7 +287,10 @@ function Thread({ id, onChanged }: { id: number; onChanged: () => void }) {
     return () => clearInterval(t);
   }, [id, show]);
 
-  useEffect(() => end.current?.scrollIntoView({ block: "end" }), [data?.messages.length]);
+  // Con llaves: scrollIntoView ya devuelve una promesa en Chrome y React la tomaría como función de limpieza.
+  useEffect(() => {
+    end.current?.scrollIntoView({ block: "end" });
+  }, [data?.messages.length]);
 
   async function send(e: FormEvent) {
     e.preventDefault();
@@ -672,7 +675,10 @@ function Simulator() {
   const [busy, setBusy] = useState(false);
   const end = useRef<HTMLDivElement>(null);
 
-  useEffect(() => end.current?.scrollIntoView({ block: "end" }), [lines]);
+  // Con llaves: scrollIntoView ya devuelve una promesa en Chrome y React la tomaría como función de limpieza.
+  useEffect(() => {
+    end.current?.scrollIntoView({ block: "end" });
+  }, [lines]);
 
   async function send(t: string, replyId?: string) {
     if (!t.trim() || busy) return;
