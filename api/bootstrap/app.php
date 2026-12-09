@@ -14,6 +14,8 @@ return Application::configure(basePath: dirname(__DIR__))
         health: '/up',
     )
     ->withMiddleware(function (Middleware $middleware): void {
+        // Railway termina el HTTPS en su proxy: sin esto url() genera http:// (p. ej. la URL del webhook de WhatsApp).
+        $middleware->trustProxies(at: '*');
         $middleware->statefulApi();
         $middleware->appendToGroup('api', PublishDuePosts::class);
         $middleware->alias([
