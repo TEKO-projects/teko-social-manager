@@ -214,17 +214,19 @@ class WhatsappController extends Controller
         if (!$bot['enabled']) {
             return;
         }
-        $names = collect($value['contacts'] ?? [])->pluck('profile.name', 'wa_id');
+        // Los contactos se indexan por teléfono (`wa_id`) o, si falta, por BSUID (`user_id`).
+        $names = collect($value['contacts'] ?? [])->mapWithKeys(fn ($c) => [(string) ($c['wa_id'] ?? $c['user_id'] ?? '') => $c['profile']['name'] ?? null]);
 
         foreach ($value['messages'] as $msg) {
             // Meta puede entregar el mismo mensaje dos veces.
             if (!Cache::add('wa:msg:' . ($msg['id'] ?? ''), 1, now()->addDay())) {
                 continue;
             }
-            $from = (string) ($msg['from'] ?? '');
+            // Meta omite el teléfono (`from`) si el usuario lo oculta; entonces solo viene su BSUID en `from_user_id`.
+            $phone = (string) ($msg['from'] ?? '');
+            $from = $phone !== '' ? $phone : (string) ($msg['from_user_id'] ?? '');
             if ($from === '') {
-                // Meta entregó el mensaje sin número de remitente: solo se registran los nombres de campo (sin datos personales).
-                Log::warning('WhatsApp inbound sin "from": msg=' . json_encode(array_keys($msg)) . ' contact=' . json_encode(array_keys($value['contacts'][0] ?? [])));
+                Log::warning('WhatsApp inbound sin remitente: msg=' . json_encode(array_keys($msg)));
                 continue;
             }
             $incoming = match ($msg['type'] ?? '') {
@@ -249,8 +251,7 @@ class WhatsappController extends Controller
                 $res = Http::timeout(15)->withToken($cred->access_token)->post("{$this->graph()}/{$phoneId}/messages", [
                     'messaging_product' => 'whatsapp',
                     'recipient_type' => 'individual',
-                    'to' => $from,
-                ] + $reply);
+                ] + ($phone !== '' ? ['to' => $phone] : ['recipient' => $from]) + $reply);
                 if ($res->failed()) {
                     Log::warning('WhatsApp send failed: ' . $res->body());
                 }
